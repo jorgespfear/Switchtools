@@ -74,36 +74,49 @@ bool tick() {
 uint32_t rngState = 0x12345678u;
 uint32_t rnd() { rngState ^= rngState << 13; rngState ^= rngState >> 17; rngState ^= rngState << 5; return rngState; }
 
-constexpr size_t BLOCK = 1u << 20;
+constexpr size_t BLOCK = 4u << 20;   // 4 MB por llamada: menos llamadas al servicio FS
+constexpr int BLOCK_MB = 4;
 unsigned char* buf = nullptr;
 
-// Prueba secuencial con bloques de 1 MB. Devuelve MB/s o -1 si falla.
+// Prueba secuencial con bloques de 4 MB. Devuelve MB/s o -1 si falla.
+// En escritura el archivo se reserva entero ANTES de medir (como CrystalDiskMark):
+// si no, el FS tiene que buscar y asignar clusters nuevos en cada llamada mientras
+// el archivo crece, lo que satura la CPU y hunde la velocidad medida.
 double seqTest(bool write) {
     phase = write ? T("ESCRITURA SECUENCIAL","SEQUENTIAL WRITE") : T("LECTURA SECUENCIAL","SEQUENTIAL READ");
     phaseColor = write ? C.orange : C.green;
     progress = 0; hist.clear(); liveMBs = 0;
-    status = write ? T("ESCRIBIENDO ARCHIVO TEMPORAL...","WRITING TEMPORARY FILE...") : T("LEYENDO ARCHIVO TEMPORAL...","READING TEMPORARY FILE...");
+    const int totalMB = SIZES_MB[sizeIdx];
+    const int blocks = totalMB / BLOCK_MB;
     FILE* f = std::fopen(TMP_PATH, write ? "wb" : "rb");
     if(!f) { status = T("NO SE PUDO ABRIR EL ARCHIVO EN sdmc:/switch/","COULD NOT OPEN THE FILE IN sdmc:/switch/"); return -1; }
     std::setvbuf(f,nullptr,_IONBF,0);
-    int blocks = SIZES_MB[sizeIdx];
+    if(write) {
+        status = T("RESERVANDO ESPACIO PARA EL ARCHIVO TEMPORAL...","PREALLOCATING TEMPORARY FILE...");
+        tick();
+        if(ftruncate(fileno(f), (off_t)totalMB*1048576) != 0) {
+            std::fclose(f); status = T("NO SE PUDO RESERVAR EL ARCHIVO (DISCO LLENO?)","COULD NOT PREALLOCATE THE FILE (DISK FULL?)"); return -1;
+        }
+        if(cancelled) { std::fclose(f); return -1; }
+    }
+    status = write ? T("ESCRIBIENDO ARCHIVO TEMPORAL...","WRITING TEMPORARY FILE...") : T("LEYENDO ARCHIVO TEMPORAL...","READING TEMPORARY FILE...");
     double t0 = nowSec(), lastDraw = t0, lastSample = t0; int lastBlock = 0;
     for(int i=0;i<blocks;i++) {
         size_t r = write ? std::fwrite(buf,1,BLOCK,f) : std::fread(buf,1,BLOCK,f);
         if(r != BLOCK) { std::fclose(f); status = write ? T("ERROR DE ESCRITURA (DISCO LLENO?)","WRITE ERROR (DISK FULL?)") : T("ERROR DE LECTURA","READ ERROR"); return -1; }
         double now = nowSec();
         if(now-lastSample >= 0.2) {
-            liveMBs = (double)(i+1-lastBlock)/(now-lastSample);
+            liveMBs = (double)(i+1-lastBlock)*BLOCK_MB/(now-lastSample);
             hist.push_back(liveMBs); lastBlock = i+1; lastSample = now;
         }
         progress = (double)(i+1)/blocks;
-        if(now-lastDraw > 0.1) { lastDraw = now; if(!tick()) { std::fclose(f); return -1; } }
+        if(now-lastDraw > 0.25) { lastDraw = now; if(!tick()) { std::fclose(f); return -1; } }
     }
     if(write) std::fflush(f);
     std::fclose(f);
     double el = nowSec()-t0; if(el < 0.01) el = 0.01;
-    liveMBs = blocks/el; progress = 1;
-    return blocks/el;
+    liveMBs = totalMB/el; progress = 1;
+    return totalMB/el;
 }
 
 // Prueba aleatoria de 4 KB durante unos segundos. Devuelve IOPS o -1.
@@ -134,7 +147,7 @@ double randTest(bool write) {
             lastOps = ops; lastSample = now;
         }
         progress = std::min(1.0,(now-t0)/DURATION);
-        if(now-lastDraw > 0.1) { lastDraw = now; if(!tick()) { std::fclose(f); return -1; } }
+        if(now-lastDraw > 0.25) { lastDraw = now; if(!tick()) { std::fclose(f); return -1; } }
     }
     std::fclose(f);
     double el = nowSec()-t0; if(el < 0.01) el = 0.01;
